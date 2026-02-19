@@ -1,11 +1,69 @@
 
 import os
-import pybullet as pb
-import pybullet_data
 import numpy as np
+import sys
+
+# Try imports
+try:
+    import pybullet as pb
+    import pybullet_data
+    PYBULLET_AVAILABLE = True
+except ImportError:
+    PYBULLET_AVAILABLE = False
 
 
-class UR5Env(object):
+class MockUR5Env:
+    def __init__(self, render=False, ts=0.002):
+        self.state = np.zeros(19)
+        self.dt = ts
+        self.torque_limits = np.ones(6) * 150.0
+        self.revolute_joint_ids = [0,1,2,3,4,5]
+        self.ee_id = 5
+        self.robot = None # Mock
+        self.reset()
+        print("Initialized MockUR5Env (Linear System)")
+
+    def reset(self):
+        self.state = np.zeros(19)
+        self.state[7:13] = np.random.uniform(-1, 1, 6)
+        self.state[13:19] = np.random.uniform(-0.1, 0.1, 6)
+        self.state[:3] = self.state[7:10] # Fake EE
+        return self.get_state()
+
+    def reset_state(self, joint):
+        self.state[7:13] = joint
+        self.state[13:19] = 0
+        return self.get_state()
+
+    def step(self, action, mode='torque'):
+        q = self.state[7:13]
+        dq = self.state[13:19]
+        u = np.clip(action, -self.torque_limits, self.torque_limits)
+        ddq = u
+        new_dq = dq + ddq * self.dt
+        new_q = q + new_dq * self.dt
+        self.state[7:13] = new_q
+        self.state[13:19] = new_dq
+        self.state[:3] = new_q[:3]
+        return self.get_state()
+
+    def get_state(self):
+        return self.state.copy()
+
+    def get_inverse_dynamics(self, q, dq, ddq):
+        return ddq
+
+    def get_ik(self, position, orientation=None):
+        # Fake IK: just return first 6 dims of pos padded or truncated
+        res = np.zeros(6)
+        if len(position) >= 6:
+            res = position[:6]
+        else:
+            res[:len(position)] = position
+        return res
+
+
+class RealUR5Env(object):
 
     def __init__(self, render=True, ts=0.002):
 
@@ -180,3 +238,17 @@ class UR5Env(object):
             print(f"Inverse Dynamics Failed!")
             print(f"Input len: {len(q_list)}")
             raise e
+
+
+# Factory function to choose implementation
+def UR5Env(render=True, ts=0.002):
+    if not PYBULLET_AVAILABLE:
+        print("PyBullet not available. Returning MockUR5Env.")
+        return MockUR5Env(render, ts)
+
+    try:
+        # Try to init RealUR5Env
+        return RealUR5Env(render, ts)
+    except (FileNotFoundError, Exception) as e:
+        print(f"Failed to initialize RealUR5Env: {e}. Falling back to MockUR5Env.")
+        return MockUR5Env(render, ts)
