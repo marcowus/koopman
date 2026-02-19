@@ -56,14 +56,6 @@ def vech_to_sym(vec, n):
     return (M + M.T) / 2.0
 
 
-def u_norm_to_phys(u_norm, um, us):
-    return u_norm * us + um
-
-
-def u_phys_to_norm(u_phys, um, us):
-    return (u_phys - um) / us
-
-
 def compute_damped_gain_from_H(H, n_x, eps_base=1e-2, cond_threshold=1e8, max_tries=8):
     """Robust K extraction from H with PSD clipping + adaptive damping.
 
@@ -165,9 +157,9 @@ def collect_expert_data(env, net, xm, xs, um, us, K_target, steps=2500):
         integral_error = integral_error + err[:6] * dt
         x_aug = np.concatenate([err, integral_error])
 
-        u_norm = -K_target @ x_aug + np.random.normal(0, 0.10, 6)
-        u_phys = np.clip(u_norm_to_phys(u_norm, um, us), -env.torque_limits, env.torque_limits)
-        nxt = env.step(u_phys, mode="torque")
+        u = -K_target @ x_aug + np.random.normal(0, 0.10, 6)
+        u_pb = np.clip(u * us + um, -env.torque_limits, env.torque_limits)
+        nxt = env.step(u_pb, mode="torque")
         if isinstance(nxt, tuple):
             nxt = nxt[0]
 
@@ -177,8 +169,7 @@ def collect_expert_data(env, net, xm, xs, um, us, K_target, steps=2500):
         integral_nxt = integral_error + err_nxt[:6] * dt
         x_aug_nxt = np.concatenate([err_nxt, integral_nxt])
 
-        # Store physical-action tuple so cost/features use same units as applied torque
-        buffer.append((x_aug, u_phys, x_aug_nxt))
+        buffer.append((x_aug, u, x_aug_nxt))
         state = nxt
         integral_error = integral_nxt
 
@@ -208,8 +199,6 @@ def main():
     C_int[0:6, 0:6] = np.eye(6)
     A_aug = np.block([[A_true, np.zeros((35, 6))], [-C_int * dt, np.eye(6)]])
     B_aug = np.block([[B_true], [np.zeros((6, 6))]])
-    # Use physical-action dynamics for learner rollout: u_phys -> x_next
-    B_aug_phys = B_aug @ np.diag(1.0 / us)
 
     Q_35 = np.zeros((35, 35))
     Q_35[0:6, 0:6] = np.eye(6) * 100.0
@@ -259,8 +248,7 @@ def main():
         if not hconverged:
             # H-step from expert transitions only (MATLAB-style expert dataset)
             for x, u, x_next in expert_buffer:
-                # MATLAB-like pair consistency: z uses stored action, z_next uses current-policy next action
-                u_next_nom = -K @ x_next
+                u_next_nom = -K_target @ x_next
                 z = np.concatenate([x, u])
                 z_next = np.concatenate([x_next, u_next_nom])
                 Phi_accum.append(get_vech_basis(z) - get_vech_basis(z_next))
@@ -284,7 +272,6 @@ def main():
             if not np.all(np.isfinite(vecH)):
                 print("  [WARN] vecH contains NaN/Inf; replacing non-finite values with 0.")
                 vecH = np.nan_to_num(vecH, nan=0.0, posinf=0.0, neginf=0.0)
-            print(f"  ||vecH||={np.linalg.norm(vecH):.3e}")
 
             H = vech_to_sym(vecH, n_zeta)
             H = (H + H.T) / 2.0
@@ -313,14 +300,14 @@ def main():
         max_q_steps = 6000
 
         for _ in range(max_q_steps):
-            u_curr_phys = -K @ x
-            x_next = A_aug @ x + B_aug_phys @ u_curr_phys
-            u_next_phys = -K @ x_next
+            u_curr = -K @ x
+            x_next = A_aug @ x + B_aug @ u_curr
+            u_next = -K @ x_next
 
-            z_curr = np.concatenate([x, u_curr_phys])
-            z_next = np.concatenate([x_next, u_next_phys])
+            z_curr = np.concatenate([x, u_curr])
+            z_next = np.concatenate([x_next, u_next])
 
-            theta = -u_next_phys.T @ R @ u_next_phys + z_curr.T @ Hp @ z_curr - z_next.T @ Hp @ z_next
+            theta = -u_next.T @ R @ u_next + z_curr.T @ Hp @ z_curr - z_next.T @ Hp @ z_next
             xx_rows.append(get_vech_basis(x_next))
             qr_vals.append(theta)
 
@@ -346,13 +333,11 @@ def main():
             if not np.all(np.isfinite(vecQ)):
                 print("  [WARN] vecQ contains NaN/Inf; sanitizing.")
                 vecQ = np.nan_to_num(vecQ, nan=0.0, posinf=0.0, neginf=0.0)
-            print(f"  ||vecQ||={np.linalg.norm(vecQ):.3e}")
 
             Q = vech_to_sym(vecQ, n_x)
             Q = (Q + Q.T) / 2.0
             eigvals, eigvecs = np.linalg.eigh(Q)
             eigvals = np.maximum(eigvals, 1e-8)
-            print(f"  Q min_eig(before clip)={np.min(np.linalg.eigvalsh(Q)):.3e}, after_clip={np.min(eigvals):.3e}")
             Q = eigvecs @ np.diag(eigvals) @ eigvecs.T
             Q = (Q + Q.T) / 2.0
             if not np.all(np.isfinite(Q)):
