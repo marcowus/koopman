@@ -56,35 +56,6 @@ def vech_to_sym(vec, n):
     return (M + M.T) / 2.0
 
 
-
-
-def compute_damped_gain_from_H(H, n_x, eps_base=1e-6, cond_threshold=1e8, max_tries=6):
-    """Compute K from H blocks with adaptive damping and PSD clipping on H_uu."""
-    H_uu = (H[n_x:, n_x:] + H[n_x:, n_x:].T) / 2.0
-    H_ux = H[n_x:, :n_x]
-
-    eigvals, eigvecs = np.linalg.eigh(H_uu)
-    clipped = bool(np.any(eigvals < eps_base))
-    if clipped:
-        eigvals = np.maximum(eigvals, eps_base)
-        H_uu = eigvecs @ np.diag(eigvals) @ eigvecs.T
-        H_uu = (H_uu + H_uu.T) / 2.0
-
-    cond_uu = np.linalg.cond(H_uu)
-    eps_used = eps_base
-    damping_applied = clipped or cond_uu > cond_threshold
-
-    H_uu_reg = H_uu + eps_used * np.eye(H_uu.shape[0])
-    while np.linalg.cond(H_uu_reg) > cond_threshold and max_tries > 0:
-        eps_used *= 10.0
-        H_uu_reg = H_uu + eps_used * np.eye(H_uu.shape[0])
-        max_tries -= 1
-        damping_applied = True
-
-    K = np.linalg.solve(H_uu_reg, H_ux)
-    return K, np.linalg.cond(H_uu), np.linalg.cond(H_uu_reg), eps_used, damping_applied, clipped
-
-
 def accurateIK(robotId, eeId, targetPos, threshold, maxIter, revIds):
     targetPos = np.array(targetPos, dtype=float).flatten()
     for _ in range(maxIter):
@@ -207,51 +178,41 @@ def main():
     H = np.eye(n_zeta)
     Hp = np.eye(n_zeta)
 
-    x_expert = np.array([x for x, _, _ in expert_buffer])
-    u_expert = np.array([u for _, u, _ in expert_buffer])
-    x_next_expert = np.array([xn for _, _, xn in expert_buffer])
+    x_batch = np.array([b[0] for b in expert_buffer])
+    u_batch = np.array([b[1] for b in expert_buffer])
+    x_next_batch = np.array([b[2] for b in expert_buffer])
+
+    x_next_vech = np.array([get_vech_basis(xn) for xn in x_next_batch])
 
     K_error_history = []
-    damping_eps = 1e-2
-    h_cond_threshold = 1e8
 
     max_iters = 25
     for it in range(max_iters):
         print(f"\nIteration {it + 1}/{max_iters}")
 
         # H-step (inverserl.m style Bellman linear regression on expert data)
-        N = len(expert_buffer)
-        Phi = np.zeros((N, n_h))
-        Omega = np.zeros(N)
-        for i, (x, u, x_next) in enumerate(expert_buffer):
-            u_next_nom = -K_target @ x_next
+        Phi = []
+        for x, u, x_next in expert_buffer:
             z = np.concatenate([x, u])
-            z_next = np.concatenate([x_next, u_next_nom])
-            Phi[i] = get_vech_basis(z) - get_vech_basis(z_next)
-            Omega[i] = x.T @ Q @ x + u.T @ R @ u
+            u_next = -K @ x_next
+            z_next = np.concatenate([x_next, u_next])
+            Phi.append(get_vech_basis(z) - get_vech_basis(z_next))
+
+        Phi = np.array(Phi)
+        Omega = np.einsum("bi,ij,bj->b", x_batch, Q, x_batch) + np.einsum("bi,ij,bj->b", u_batch, R, u_batch)
         rank_phi = np.linalg.matrix_rank(Phi)
-        svals_phi = np.linalg.svd(Phi, compute_uv=False)
-        min_sv_phi = float(svals_phi[-1]) if svals_phi.size else 0.0
-        cond_phi = float(svals_phi[0] / max(min_sv_phi, 1e-12)) if svals_phi.size else np.inf
-        print(f"  H-step rank(Phi)={rank_phi}/{n_h}, min_sv={min_sv_phi:.3e}, cond~={cond_phi:.3e}")
+        print(f"  H-step rank(Phi)={rank_phi}/{n_h}")
 
         vecH, *_ = np.linalg.lstsq(Phi, Omega, rcond=None)
         H = vech_to_sym(vecH, n_zeta)
         Hp = H - np.block([[Q, np.zeros((n_x, n_u))], [np.zeros((n_u, n_x)), R]])
 
-        K, cond_huu, cond_huu_reg, eps_used, damping_applied, psd_clipped = compute_damped_gain_from_H(
-            H, n_x, eps_base=damping_eps, cond_threshold=h_cond_threshold
-        )
-        print(
-            f"  H_uu cond={cond_huu:.3e}, reg_cond={cond_huu_reg:.3e}, "
-            f"eps={eps_used:.1e}, damping={damping_applied}, psd_clip={psd_clipped}"
-        )
+        H_uu = H[n_x:, n_x:]
+        H_ux = H[n_x:, :n_x]
+        K = np.linalg.pinv(H_uu) @ H_ux
         print("  H update completed.")
 
         # Q-step (inverserl.m theta regression)
-        x_batch = x_expert
-        x_next_batch = x_next_expert
-
         u_curr_batch = -(K @ x_batch.T).T
         u_next_batch = -(K @ x_next_batch.T).T
 
@@ -264,7 +225,6 @@ def main():
             - np.einsum("bi,ij,bj->b", z_next_batch, Hp, z_next_batch)
         )
 
-        x_next_vech = np.array([get_vech_basis(xn) for xn in x_next_batch])
         rank_xx = np.linalg.matrix_rank(x_next_vech)
         print(f"  Q-step rank(xx)={rank_xx}/{n_q}")
         vecQ, *_ = np.linalg.lstsq(x_next_vech, theta, rcond=None)
