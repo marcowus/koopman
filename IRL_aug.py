@@ -3,12 +3,15 @@ import sys
 import numpy as np
 import torch
 from scipy.linalg import solve_discrete_are
-import pybullet as pb
+try:
+    import pybullet as pb
+except ImportError:
+    pb = None
 import matplotlib.pyplot as plt
 
 # Setup absolute paths
 file_dir = os.path.dirname(os.path.abspath(__file__))
-main_dir = os.path.dirname(os.path.dirname(file_dir))
+main_dir = file_dir  # Assuming flat structure for this env
 if main_dir not in sys.path:
     sys.path.append(main_dir)
 
@@ -56,18 +59,6 @@ def vech_to_sym(vec, n):
     return (M + M.T) / 2.0
 
 
-def accurateIK(robotId, eeId, targetPos, threshold, maxIter, revIds):
-    targetPos = np.array(targetPos, dtype=float).flatten()
-    for _ in range(maxIter):
-        jnts = pb.calculateInverseKinematics(robotId, eeId, targetPos)
-        for i, jid in enumerate(revIds):
-            pb.resetJointState(robotId, jid, jnts[i])
-        newPos = np.array(pb.getLinkState(robotId, eeId)[4], dtype=float).flatten()
-        if np.sum((targetPos - newPos) ** 2) < threshold:
-            break
-    return np.array([pb.getJointState(robotId, jid)[0] for jid in revIds])
-
-
 def collect_expert_data(env, net, xm, xs, um, us, K_target, steps=2500):
     """Collect one expert trajectory in lifted augmented coordinates."""
     dt = env.dt
@@ -83,14 +74,9 @@ def collect_expert_data(env, net, xm, xs, um, us, K_target, steps=2500):
     )
 
     for i in range(len(t_ex)):
-        states_des[i, 3:9] = accurateIK(
-            env.robot,
-            env.ee_id,
-            states_des[i, :3],
-            1e-4,
-            500,
-            env.revolute_joint_ids,
-        )
+        # Use env.get_ik for robustness (works for Real and Mock)
+        states_des[i, 3:9] = env.get_ik(states_des[i, :3])
+
     states_des[:, 9:15] = np.gradient(states_des[:, 3:9], axis=0) / dt
 
     device = torch.device("cpu")

@@ -251,7 +251,7 @@ def main():
     parser.add_argument("--train_steps", type=int, default=300000)
     # [NEW] Data Directory Argument
     parser.add_argument("--data_dir", type=str, 
-                        default="../../Data/Data_simulation/Trajectory_Data",
+                        default="Data/Data_simulation/Trajectory_Data",
                         help="Path to folder containing .mat trajectory files")
     
     args = parser.parse_args()

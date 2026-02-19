@@ -1,0 +1,7 @@
+Data/
+__pycache__/
+*.pyc
+*.mat
+*.pth
+*.npz
+*.png
