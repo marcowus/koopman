@@ -178,11 +178,11 @@ def main():
     H = np.eye(n_zeta)
     Hp = np.eye(n_zeta)
 
-    Phi = []
-    Omega = []
-    xx = []
-    qr = []
-    hconverged = False
+    x_batch = np.array([b[0] for b in expert_buffer])
+    u_batch = np.array([b[1] for b in expert_buffer])
+    x_next_batch = np.array([b[2] for b in expert_buffer])
+
+    x_next_vech = np.array([get_vech_basis(xn) for xn in x_next_batch])
 
     K_error_history = []
 
@@ -190,55 +190,50 @@ def main():
     for it in range(max_iters):
         print(f"\nIteration {it + 1}/{max_iters}")
 
-        if not hconverged:
-            for x, u, x_next in expert_buffer:
-                z = np.concatenate([x, u])
-                u_next = -K @ x_next
-                z_next = np.concatenate([x_next, u_next])
-
-                Phi.append(get_vech_basis(z) - get_vech_basis(z_next))
-                Omega.append(x.T @ Q @ x + u.T @ R @ u)
-
-                Phi_np = np.array(Phi)
-                if np.linalg.matrix_rank(Phi_np) >= n_h:
-                    vecH, *_ = np.linalg.lstsq(Phi_np, np.array(Omega), rcond=None)
-                    H = vech_to_sym(vecH, n_zeta)
-                    Hp = H - np.block([[Q, np.zeros((n_x, n_u))], [np.zeros((n_u, n_x)), R]])
-
-                    H_uu = H[n_x:, n_x:]
-                    H_ux = H[n_x:, :n_x]
-                    K = np.linalg.pinv(H_uu) @ H_ux
-
-                    Phi = []
-                    Omega = []
-                    hconverged = True
-                    print("  H update completed from expert batch.")
-                    break
-
-        for x, _, x_next in expert_buffer:
-            u_curr = -K @ x
+        # H-step (inverserl.m style Bellman linear regression on expert data)
+        Phi = []
+        for x, u, x_next in expert_buffer:
+            z = np.concatenate([x, u])
             u_next = -K @ x_next
-
-            z_curr = np.concatenate([x, u_curr])
             z_next = np.concatenate([x_next, u_next])
+            Phi.append(get_vech_basis(z) - get_vech_basis(z_next))
 
-            theta = -(u_next.T @ R @ u_next) + z_curr.T @ Hp @ z_curr - z_next.T @ Hp @ z_next
-            xx.append(get_vech_basis(x_next))
-            qr.append(theta)
+        Phi = np.array(Phi)
+        Omega = np.einsum("bi,ij,bj->b", x_batch, Q, x_batch) + np.einsum("bi,ij,bj->b", u_batch, R, u_batch)
+        rank_phi = np.linalg.matrix_rank(Phi)
+        print(f"  H-step rank(Phi)={rank_phi}/{n_h}")
 
-            if np.linalg.matrix_rank(np.array(xx)) >= n_q:
-                vecQ, *_ = np.linalg.lstsq(np.array(xx), np.array(qr), rcond=None)
-                Q = vech_to_sym(vecQ, n_x)
-                Q = (Q + Q.T) / 2.0
-                eigvals, eigvecs = np.linalg.eigh(Q)
-                eigvals = np.maximum(eigvals, 1e-8)
-                Q = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        vecH, *_ = np.linalg.lstsq(Phi, Omega, rcond=None)
+        H = vech_to_sym(vecH, n_zeta)
+        Hp = H - np.block([[Q, np.zeros((n_x, n_u))], [np.zeros((n_u, n_x)), R]])
 
-                xx = []
-                qr = []
-                hconverged = False
-                print("  Q update completed; resetting H stage.")
-                break
+        H_uu = H[n_x:, n_x:]
+        H_ux = H[n_x:, :n_x]
+        K = np.linalg.pinv(H_uu) @ H_ux
+        print("  H update completed.")
+
+        # Q-step (inverserl.m theta regression)
+        u_curr_batch = -(K @ x_batch.T).T
+        u_next_batch = -(K @ x_next_batch.T).T
+
+        z_curr_batch = np.hstack([x_batch, u_curr_batch])
+        z_next_batch = np.hstack([x_next_batch, u_next_batch])
+
+        theta = (
+            -np.einsum("bi,ij,bj->b", u_next_batch, R, u_next_batch)
+            + np.einsum("bi,ij,bj->b", z_curr_batch, Hp, z_curr_batch)
+            - np.einsum("bi,ij,bj->b", z_next_batch, Hp, z_next_batch)
+        )
+
+        rank_xx = np.linalg.matrix_rank(x_next_vech)
+        print(f"  Q-step rank(xx)={rank_xx}/{n_q}")
+        vecQ, *_ = np.linalg.lstsq(x_next_vech, theta, rcond=None)
+        Q = vech_to_sym(vecQ, n_x)
+        Q = (Q + Q.T) / 2.0
+        eigvals, eigvecs = np.linalg.eigh(Q)
+        eigvals = np.maximum(eigvals, 1e-8)
+        Q = eigvecs @ np.diag(eigvals) @ eigvecs.T
+        print("  Q update completed.")
 
         k_err = np.linalg.norm(K - K_target)
         K_error_history.append(k_err)
